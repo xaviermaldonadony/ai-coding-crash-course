@@ -1,6 +1,12 @@
 import { eq, inArray, ne, and } from "drizzle-orm";
 import { db } from "~/db";
-import { courses, purchases, enrollments, CourseStatus } from "~/db/schema";
+import {
+  courses,
+  purchases,
+  enrollments,
+  courseRatings,
+  CourseStatus,
+} from "~/db/schema";
 
 // ─── Analytics Service ───
 // Instructor earnings, computed at query time from purchases.
@@ -12,6 +18,13 @@ function splitGross(gross: number) {
   // Round once on the sum so gross = fee + net always holds exactly.
   const fee = Math.round(gross * PLATFORM_FEE_RATE);
   return { gross, fee, net: gross - fee };
+}
+
+/** Completed share of enrollments, 0..1. Zero enrollments give 0, not NaN. */
+function completionRate(rows: { completedAt: string | null }[]) {
+  return rows.length
+    ? rows.filter((r) => r.completedAt !== null).length / rows.length
+    : 0;
 }
 
 export function getInstructorAnalytics(instructorId: number) {
@@ -35,9 +48,28 @@ export function getInstructorAnalytics(instructorId: number) {
         .all()
     : [];
 
+  const enrollmentRows = courseIds.length
+    ? db
+        .select({
+          courseId: enrollments.courseId,
+          completedAt: enrollments.completedAt,
+        })
+        .from(enrollments)
+        .where(inArray(enrollments.courseId, courseIds))
+        .all()
+    : [];
+  const ratingRows = courseIds.length
+    ? db
+        .select({ rating: courseRatings.rating })
+        .from(courseRatings)
+        .where(inArray(courseRatings.courseId, courseIds))
+        .all()
+    : [];
+
   const perCourse = instructorCourses.map((course) => {
     const own = rows.filter((r) => r.courseId === course.id);
     const gross = own.reduce((sum, r) => sum + r.amountPaid, 0);
+    const ownEnrollments = enrollmentRows.filter((e) => e.courseId === course.id);
     return {
       id: course.id,
       title: course.title,
@@ -45,11 +77,22 @@ export function getInstructorAnalytics(instructorId: number) {
       status: course.status,
       sales: own.length,
       net: splitGross(gross).net,
+      enrollments: ownEnrollments.length,
+      completionRate: completionRate(ownEnrollments),
     };
   });
 
   const totals = splitGross(rows.reduce((sum, r) => sum + r.amountPaid, 0));
-  return { ...totals, courses: perCourse };
+  return {
+    ...totals,
+    enrollments: enrollmentRows.length,
+    completionRate: completionRate(enrollmentRows),
+    ratingCount: ratingRows.length,
+    averageRating: ratingRows.length
+      ? ratingRows.reduce((sum, r) => sum + r.rating, 0) / ratingRows.length
+      : null,
+    courses: perCourse,
+  };
 }
 
 // ─── Time series ───

@@ -42,6 +42,30 @@ export async function loader({ request }: Route.LoaderArgs) {
   };
 }
 
+function formatPercent(rate: number) {
+  return `${Math.round(rate * 100)}%`;
+}
+
+function Kpi({
+  label,
+  value,
+  note,
+}: {
+  label: string;
+  value: string;
+  note?: string;
+}) {
+  return (
+    <Card>
+      <CardHeader>
+        <p className="text-sm text-muted-foreground">{label}</p>
+        <p className="text-2xl font-bold">{value}</p>
+        {note && <p className="text-xs text-muted-foreground">{note}</p>}
+      </CardHeader>
+    </Card>
+  );
+}
+
 export default function InstructorAnalytics({
   loaderData,
 }: Route.ComponentProps) {
@@ -72,6 +96,32 @@ export default function InstructorAnalytics({
         </div>
       ) : (
         <>
+          <div className="mb-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <Kpi
+              label="Enrollments"
+              value={String(analytics.enrollments)}
+              note="All time"
+            />
+            <Kpi
+              label="Completion rate"
+              value={formatPercent(analytics.completionRate)}
+              note="All time"
+            />
+            <Kpi
+              label="Average rating"
+              value={
+                analytics.averageRating === null
+                  ? "No ratings yet"
+                  : `${analytics.averageRating.toFixed(1)} / 5`
+              }
+              note={
+                analytics.ratingCount > 0
+                  ? `All time · ${analytics.ratingCount} rating${analytics.ratingCount === 1 ? "" : "s"}`
+                  : "All time"
+              }
+            />
+          </div>
+
           <Card className="mb-8 max-w-md">
             <CardHeader>
               <p className="text-sm text-muted-foreground">Net earnings</p>
@@ -105,6 +155,8 @@ export default function InstructorAnalytics({
               <tr>
                 <th className="py-2 font-medium">Course</th>
                 <th className="py-2 text-right font-medium">Sales</th>
+                <th className="py-2 text-right font-medium">Enrollments</th>
+                <th className="py-2 text-right font-medium">Completion</th>
                 <th className="py-2 text-right font-medium">Net earnings</th>
               </tr>
             </thead>
@@ -125,6 +177,10 @@ export default function InstructorAnalytics({
                     )}
                   </td>
                   <td className="py-2 text-right">{course.sales}</td>
+                  <td className="py-2 text-right">{course.enrollments}</td>
+                  <td className="py-2 text-right">
+                    {formatPercent(course.completionRate)}
+                  </td>
                   <td className="py-2 text-right">{formatPrice(course.net)}</td>
                 </tr>
               ))}

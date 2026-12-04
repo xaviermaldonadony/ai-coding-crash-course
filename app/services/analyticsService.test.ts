@@ -193,3 +193,91 @@ describe("analyticsService time series", () => {
     expect(result.enrollments).toEqual([]);
   });
 });
+
+describe("analyticsService completion and ratings", () => {
+  beforeEach(() => {
+    testDb = createTestDb();
+    base = seedBaseData(testDb);
+  });
+
+  function addStudent(n: number) {
+    return testDb
+      .insert(schema.users)
+      .values({
+        name: `S${n}`,
+        email: `s${n}@example.com`,
+        role: schema.UserRole.Student,
+      })
+      .returning()
+      .get();
+  }
+
+  function enroll(courseId: number, n: number, completed: boolean) {
+    const u = addStudent(n);
+    testDb
+      .insert(schema.enrollments)
+      .values({
+        userId: u.id,
+        courseId,
+        completedAt: completed ? "2026-12-01T00:00:00.000Z" : null,
+      })
+      .run();
+    return u;
+  }
+
+  it("reports zero completion for a course with no enrollments", () => {
+    const result = getInstructorAnalytics(base.instructor.id);
+    expect(result.enrollments).toBe(0);
+    expect(result.completionRate).toBe(0);
+    expect(result.courses[0]).toMatchObject({ enrollments: 0, completionRate: 0 });
+  });
+
+  it("computes completion rate overall and per course, non-draft only", () => {
+    const second = addCourse(
+      base.instructor.id,
+      "second",
+      schema.CourseStatus.Archived
+    );
+    const draft = addCourse(base.instructor.id, "draft", schema.CourseStatus.Draft);
+    enroll(base.course.id, 1, true);
+    enroll(base.course.id, 2, false);
+    enroll(second.id, 3, false);
+    enroll(second.id, 4, false);
+    enroll(draft.id, 5, true);
+
+    const result = getInstructorAnalytics(base.instructor.id);
+    expect(result.enrollments).toBe(4);
+    expect(result.completionRate).toBe(0.25);
+    const byId = Object.fromEntries(result.courses.map((c) => [c.id, c]));
+    expect(byId[base.course.id]).toMatchObject({ enrollments: 2, completionRate: 0.5 });
+    expect(byId[second.id]).toMatchObject({ enrollments: 2, completionRate: 0 });
+  });
+
+  it("returns a null average rating when there are no ratings", () => {
+    const result = getInstructorAnalytics(base.instructor.id);
+    expect(result.averageRating).toBeNull();
+    expect(result.ratingCount).toBe(0);
+  });
+
+  it("averages ratings across the instructor's non-draft courses", () => {
+    const second = addCourse(
+      base.instructor.id,
+      "second",
+      schema.CourseStatus.Published
+    );
+    const draft = addCourse(base.instructor.id, "draft", schema.CourseStatus.Draft);
+    const rate = (courseId: number, n: number, rating: number) =>
+      testDb
+        .insert(schema.courseRatings)
+        .values({ userId: addStudent(n).id, courseId, rating })
+        .run();
+    rate(base.course.id, 1, 5);
+    rate(base.course.id, 2, 4);
+    rate(second.id, 3, 3);
+    rate(draft.id, 4, 1);
+
+    const result = getInstructorAnalytics(base.instructor.id);
+    expect(result.ratingCount).toBe(3);
+    expect(result.averageRating).toBe(4);
+  });
+});
