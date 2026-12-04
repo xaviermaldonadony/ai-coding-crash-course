@@ -1,6 +1,6 @@
 import { eq, inArray, ne, and } from "drizzle-orm";
 import { db } from "~/db";
-import { courses, purchases, CourseStatus } from "~/db/schema";
+import { courses, purchases, enrollments, CourseStatus } from "~/db/schema";
 
 // ─── Analytics Service ───
 // Instructor earnings, computed at query time from purchases.
@@ -50,4 +50,102 @@ export function getInstructorAnalytics(instructorId: number) {
 
   const totals = splitGross(rows.reduce((sum, r) => sum + r.amountPaid, 0));
   return { ...totals, courses: perCourse };
+}
+
+// ─── Time series ───
+
+export type TimeWindow = "30d" | "90d" | "all";
+
+export const TIME_WINDOWS: readonly TimeWindow[] = ["30d", "90d", "all"];
+
+const WINDOW_DAYS = { "30d": 30, "90d": 90 } as const;
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function dayKey(date: Date) {
+  return date.toISOString().slice(0, 10);
+}
+
+function dayRange(startKey: string, endKey: string) {
+  const days: string[] = [];
+  const end = Date.parse(endKey);
+  for (let t = Date.parse(startKey); t <= end; t += DAY_MS) {
+    days.push(dayKey(new Date(t)));
+  }
+  return days;
+}
+
+/**
+ * Daily net earnings and enrollments across the instructor's non-draft
+ * courses. Days are UTC. 30d/90d windows end today and include today, so they
+ * hold exactly 30/90 buckets. "all" starts at the first recorded event.
+ * Days with no activity are present with zero so charts have a continuous axis.
+ */
+export function getInstructorTimeSeries(
+  instructorId: number,
+  timeWindow: TimeWindow,
+  now: Date = new Date()
+) {
+  const courseIds = db
+    .select({ id: courses.id })
+    .from(courses)
+    .where(
+      and(
+        eq(courses.instructorId, instructorId),
+        ne(courses.status, CourseStatus.Draft)
+      )
+    )
+    .all()
+    .map((c) => c.id);
+
+  const sales = courseIds.length
+    ? db
+        .select({ at: purchases.createdAt, amount: purchases.amountPaid })
+        .from(purchases)
+        .where(inArray(purchases.courseId, courseIds))
+        .all()
+    : [];
+  const signups = courseIds.length
+    ? db
+        .select({ at: enrollments.enrolledAt })
+        .from(enrollments)
+        .where(inArray(enrollments.courseId, courseIds))
+        .all()
+    : [];
+
+  const today = dayKey(now);
+  let start: string;
+  if (timeWindow === "all") {
+    const keys = [...sales.map((s) => s.at), ...signups.map((s) => s.at)].map(
+      (at) => at.slice(0, 10)
+    );
+    if (keys.length === 0) return { revenue: [], enrollments: [] };
+    start = keys.reduce((a, b) => (a < b ? a : b));
+  } else {
+    const length = WINDOW_DAYS[timeWindow];
+    start = dayKey(new Date(now.getTime() - (length - 1) * DAY_MS));
+  }
+
+  const days = dayRange(start, today);
+  const grossByDay = new Map<string, number>();
+  for (const s of sales) {
+    const k = s.at.slice(0, 10);
+    grossByDay.set(k, (grossByDay.get(k) ?? 0) + s.amount);
+  }
+  const countByDay = new Map<string, number>();
+  for (const s of signups) {
+    const k = s.at.slice(0, 10);
+    countByDay.set(k, (countByDay.get(k) ?? 0) + 1);
+  }
+
+  return {
+    revenue: days.map((date) => ({
+      date,
+      net: splitGross(grossByDay.get(date) ?? 0).net,
+    })),
+    enrollments: days.map((date) => ({
+      date,
+      count: countByDay.get(date) ?? 0,
+    })),
+  };
 }

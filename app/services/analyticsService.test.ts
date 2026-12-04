@@ -11,7 +11,7 @@ vi.mock("~/db", () => ({
   },
 }));
 
-import { getInstructorAnalytics } from "./analyticsService";
+import { getInstructorAnalytics, getInstructorTimeSeries } from "./analyticsService";
 import { createPurchase, createTeamPurchase } from "./purchaseService";
 
 function addCourse(
@@ -102,5 +102,94 @@ describe("analyticsService", () => {
     expect(result.courses[0].sales).toBe(1);
     expect(result.gross).toBe(5000);
     expect(result.net).toBe(4000);
+  });
+});
+
+describe("analyticsService time series", () => {
+  const now = new Date("2026-12-04T12:00:00.000Z");
+
+  function sale(at: string, amount: number, courseId = 0) {
+    const cid = courseId || base.course.id;
+    testDb
+      .insert(schema.purchases)
+      .values({ userId: base.user.id, courseId: cid, amountPaid: amount, createdAt: at })
+      .run();
+  }
+  function enroll(at: string, courseId = 0) {
+    testDb
+      .insert(schema.enrollments)
+      .values({ userId: base.user.id, courseId: courseId || base.course.id, enrolledAt: at })
+      .run();
+  }
+
+  beforeEach(() => {
+    testDb = createTestDb();
+    base = seedBaseData(testDb);
+  });
+
+  it("30d window has 30 daily buckets, including 29 days ago and excluding 30", () => {
+    sale("2026-11-05T00:00:00.000Z", 1000); // 29 days ago: in
+    sale("2026-11-04T23:59:59.000Z", 5000); // 30 days ago: out
+    enroll("2026-11-05T08:00:00.000Z");
+    enroll("2026-11-04T08:00:00.000Z");
+
+    const result = getInstructorTimeSeries(base.instructor.id, "30d", now);
+    expect(result.revenue).toHaveLength(30);
+    expect(result.enrollments).toHaveLength(30);
+    expect(result.revenue[0]).toEqual({ date: "2026-11-05", net: 800 });
+    expect(result.enrollments[0]).toEqual({ date: "2026-11-05", count: 1 });
+    expect(result.revenue[29]).toEqual({ date: "2026-12-04", net: 0 });
+    expect(result.revenue.reduce((s, r) => s + r.net, 0)).toBe(800);
+  });
+
+  it("90d window includes a sale 60 days ago that 30d excludes", () => {
+    sale("2026-10-05T10:00:00.000Z", 1000);
+    const thirty = getInstructorTimeSeries(base.instructor.id, "30d", now);
+    const ninety = getInstructorTimeSeries(base.instructor.id, "90d", now);
+    expect(thirty.revenue.every((r) => r.net === 0)).toBe(true);
+    expect(ninety.revenue).toHaveLength(90);
+    expect(ninety.revenue.find((r) => r.date === "2026-10-05")).toEqual({
+      date: "2026-10-05",
+      net: 800,
+    });
+  });
+
+  it("all-time starts at the first event and ends today", () => {
+    sale("2026-01-01T10:00:00.000Z", 1000);
+    enroll("2025-12-30T10:00:00.000Z");
+    const result = getInstructorTimeSeries(base.instructor.id, "all", now);
+    expect(result.revenue[0].date).toBe("2025-12-30");
+    expect(result.revenue.at(-1)!.date).toBe("2026-12-04");
+    expect(result.enrollments[0]).toEqual({ date: "2025-12-30", count: 1 });
+    expect(result.revenue.find((r) => r.date === "2026-01-01")!.net).toBe(800);
+  });
+
+  it("buckets several events on the same day together", () => {
+    sale("2026-12-03T01:00:00.000Z", 1000);
+    sale("2026-12-03T23:00:00.000Z", 2000);
+    enroll("2026-12-03T01:00:00.000Z");
+    enroll("2026-12-03T02:00:00.000Z");
+    enroll("2026-12-03T03:00:00.000Z");
+    const result = getInstructorTimeSeries(base.instructor.id, "30d", now);
+    expect(result.revenue.find((r) => r.date === "2026-12-03")!.net).toBe(2400);
+    expect(result.enrollments.find((r) => r.date === "2026-12-03")!.count).toBe(3);
+  });
+
+  it("ignores draft courses and other instructors", () => {
+    const draft = addCourse(base.instructor.id, "draft", schema.CourseStatus.Draft);
+    const other = addCourse(base.user.id, "other", schema.CourseStatus.Published);
+    sale("2026-12-03T01:00:00.000Z", 700, draft.id);
+    sale("2026-12-03T01:00:00.000Z", 900, other.id);
+    enroll("2026-12-03T01:00:00.000Z", draft.id);
+    enroll("2026-12-03T01:00:00.000Z", other.id);
+    const result = getInstructorTimeSeries(base.instructor.id, "30d", now);
+    expect(result.revenue.every((r) => r.net === 0)).toBe(true);
+    expect(result.enrollments.every((r) => r.count === 0)).toBe(true);
+  });
+
+  it("all-time with no data is empty", () => {
+    const result = getInstructorTimeSeries(base.instructor.id, "all", now);
+    expect(result.revenue).toEqual([]);
+    expect(result.enrollments).toEqual([]);
   });
 });

@@ -4,12 +4,15 @@ import { requireUserId } from "~/lib/access.server";
 import { getUserById } from "~/services/userService";
 import {
   getInstructorAnalytics,
+  getInstructorTimeSeries,
   PLATFORM_FEE_RATE,
+  TIME_WINDOWS,
 } from "~/services/analyticsService";
 import { CourseStatus, UserRole } from "~/db/schema";
 import { formatPrice } from "~/lib/utils";
 import { Card, CardContent, CardHeader } from "~/components/ui/card";
 import { Button } from "~/components/ui/button";
+import { AnalyticsCharts, WindowSelector } from "~/components/analytics-charts";
 import { AlertTriangle, BarChart3 } from "lucide-react";
 
 export function meta() {
@@ -27,7 +30,13 @@ export async function loader({ request }: Route.LoaderArgs) {
     throw data("Only instructors can access this page.", { status: 403 });
   }
 
+  const requested = new URL(request.url).searchParams.get("window");
+  const timeWindow =
+    TIME_WINDOWS.find((w) => w === requested) ?? "30d";
+
   return {
+    timeWindow,
+    series: getInstructorTimeSeries(currentUserId, timeWindow),
     analytics: getInstructorAnalytics(currentUserId),
     feePercent: Math.round(PLATFORM_FEE_RATE * 100),
   };
@@ -36,7 +45,7 @@ export async function loader({ request }: Route.LoaderArgs) {
 export default function InstructorAnalytics({
   loaderData,
 }: Route.ComponentProps) {
-  const { analytics, feePercent } = loaderData;
+  const { analytics, feePercent, timeWindow, series } = loaderData;
   const isEmpty =
     analytics.courses.length === 0 ||
     analytics.courses.every((c) => c.sales === 0);
@@ -79,6 +88,17 @@ export default function InstructorAnalytics({
               </div>
             </CardContent>
           </Card>
+
+          <div className="mb-4 flex items-center justify-between">
+            <h2 className="text-lg font-semibold">Trends</h2>
+            <WindowSelector value={timeWindow} />
+          </div>
+          <div className="mb-8">
+            <AnalyticsCharts
+              revenue={series.revenue}
+              enrollments={series.enrollments}
+            />
+          </div>
 
           <table className="w-full text-left text-sm">
             <thead className="border-b text-muted-foreground">
