@@ -5,6 +5,7 @@ import type { Route } from "./+types/login";
 import { getUserByEmail } from "~/services/userService";
 import { setCurrentUserId, getCurrentUserId } from "~/lib/session";
 import { parseFormData } from "~/lib/validation";
+import { UserRole } from "~/db/schema";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { Card, CardContent } from "~/components/ui/card";
@@ -60,7 +61,10 @@ export async function action({ request, url }: Route.ActionArgs) {
   }
 
   const redirectTo = url.searchParams.get("redirectTo");
-  const destination = redirectTo && redirectTo.startsWith("/") ? redirectTo : "/courses";
+  const defaultDestination =
+    user.role === UserRole.Instructor ? "/instructor/analytics" : "/courses";
+  const destination =
+    redirectTo && redirectTo.startsWith("/") ? redirectTo : defaultDestination;
 
   const cookie = await setCurrentUserId(request, user.id);
   throw redirect(destination, {
