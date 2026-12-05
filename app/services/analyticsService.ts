@@ -1,4 +1,4 @@
-import { eq, inArray, ne, and, asc } from "drizzle-orm";
+import { eq, inArray, ne, and, asc, type SQL } from "drizzle-orm";
 import { db } from "~/db";
 import {
   courses,
@@ -8,6 +8,7 @@ import {
   lessons,
   modules,
   lessonProgress,
+  users,
   CourseStatus,
 } from "~/db/schema";
 
@@ -30,19 +31,47 @@ function completionRate(rows: { completedAt: string | null }[]) {
     : 0;
 }
 
-export function getInstructorAnalytics(instructorId: number) {
-  const instructorCourses = db
-    .select()
-    .from(courses)
-    .where(
-      and(
-        eq(courses.instructorId, instructorId),
-        ne(courses.status, CourseStatus.Draft)
-      )
-    )
-    .all();
+/**
+ * What the analytics cover: the whole platform, one instructor's courses, or a
+ * single course. Drafts are always excluded.
+ */
+export type AnalyticsScope =
+  | { type: "all" }
+  | { type: "instructor"; instructorId: number }
+  | { type: "course"; courseId: number };
 
-  const courseIds = instructorCourses.map((c) => c.id);
+function scopeCondition(scope: AnalyticsScope): SQL | undefined {
+  const notDraft = ne(courses.status, CourseStatus.Draft);
+  switch (scope.type) {
+    case "all":
+      return notDraft;
+    case "instructor":
+      return and(eq(courses.instructorId, scope.instructorId), notDraft);
+    case "course":
+      return and(eq(courses.id, scope.courseId), notDraft);
+  }
+}
+
+function coursesInScope(scope: AnalyticsScope) {
+  return db
+    .select({
+      id: courses.id,
+      title: courses.title,
+      slug: courses.slug,
+      status: courses.status,
+      instructorId: courses.instructorId,
+      instructorName: users.name,
+    })
+    .from(courses)
+    .innerJoin(users, eq(users.id, courses.instructorId))
+    .where(scopeCondition(scope))
+    .all();
+}
+
+export function getAnalytics(scope: AnalyticsScope) {
+  const scopedCourses = coursesInScope(scope);
+
+  const courseIds = scopedCourses.map((c) => c.id);
   const rows = courseIds.length
     ? db
         .select({ courseId: purchases.courseId, amountPaid: purchases.amountPaid })
@@ -69,7 +98,7 @@ export function getInstructorAnalytics(instructorId: number) {
         .all()
     : [];
 
-  const perCourse = instructorCourses.map((course) => {
+  const perCourse = scopedCourses.map((course) => {
     const own = rows.filter((r) => r.courseId === course.id);
     const gross = own.reduce((sum, r) => sum + r.amountPaid, 0);
     const ownEnrollments = enrollmentRows.filter((e) => e.courseId === course.id);
@@ -78,6 +107,8 @@ export function getInstructorAnalytics(instructorId: number) {
       title: course.title,
       slug: course.slug,
       status: course.status,
+      instructorId: course.instructorId,
+      instructorName: course.instructorName,
       sales: own.length,
       net: splitGross(gross).net,
       enrollments: ownEnrollments.length,
@@ -122,27 +153,17 @@ function dayRange(startKey: string, endKey: string) {
 }
 
 /**
- * Daily net earnings and enrollments across the instructor's non-draft
- * courses. Days are UTC. 30d/90d windows end today and include today, so they
+ * Daily net earnings and enrollments across the non-draft courses in scope.
+ * Days are UTC. 30d/90d windows end today and include today, so they
  * hold exactly 30/90 buckets. "all" starts at the first recorded event.
  * Days with no activity are present with zero so charts have a continuous axis.
  */
-export function getInstructorTimeSeries(
-  instructorId: number,
+export function getTimeSeries(
+  scope: AnalyticsScope,
   timeWindow: TimeWindow,
   now: Date = new Date()
 ) {
-  const courseIds = db
-    .select({ id: courses.id })
-    .from(courses)
-    .where(
-      and(
-        eq(courses.instructorId, instructorId),
-        ne(courses.status, CourseStatus.Draft)
-      )
-    )
-    .all()
-    .map((c) => c.id);
+  const courseIds = coursesInScope(scope).map((c) => c.id);
 
   const sales = courseIds.length
     ? db
@@ -199,26 +220,16 @@ export function getInstructorTimeSeries(
 // ─── Lesson drop-off funnel ───
 
 /**
- * Per-lesson reach for one of the instructor's non-draft courses, in course
+ * Per-lesson reach for one non-draft course in scope, in course
  * order (module position, then lesson position). A student "reached" a lesson
  * when any progress row exists for them and it, whatever its status.
  * `dropOff` is the share of students who reached the previous lesson but not
  * this one (null for the first lesson). `isWorst` flags the single largest
  * drop-off, first on ties; nothing is flagged when no one drops off.
- * Returns null when the course is not the instructor's or is a draft.
+ * Returns null when the course is outside the scope or is a draft.
  */
-export function getLessonFunnel(instructorId: number, courseId: number) {
-  const course = db
-    .select()
-    .from(courses)
-    .where(
-      and(
-        eq(courses.id, courseId),
-        eq(courses.instructorId, instructorId),
-        ne(courses.status, CourseStatus.Draft)
-      )
-    )
-    .get();
+export function getLessonFunnel(scope: AnalyticsScope, courseId: number) {
+  const course = coursesInScope(scope).find((c) => c.id === courseId);
   if (!course) return null;
 
   const ordered = db

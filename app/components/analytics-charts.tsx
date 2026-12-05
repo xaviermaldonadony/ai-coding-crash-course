@@ -155,27 +155,115 @@ export type FunnelLesson = {
   isWorst: boolean;
 };
 
+/** Hidden inputs that carry the admin filters through a GET form. */
+function FilterInputs({
+  timeWindow,
+  instructorId,
+}: {
+  timeWindow: TimeWindow;
+  instructorId?: number | null;
+}) {
+  return (
+    <>
+      <input type="hidden" name="window" value={timeWindow} />
+      {instructorId != null && (
+        <input type="hidden" name="instructorId" value={instructorId} />
+      )}
+    </>
+  );
+}
+
 export function CoursePicker({
   courses,
   value,
   timeWindow,
+  instructorId,
 }: {
   courses: Array<{ id: number; title: string }>;
-  value: number;
+  value: number | null;
   timeWindow: TimeWindow;
+  instructorId?: number | null;
 }) {
   return (
     <Form method="get" preventScrollReset>
-      <input type="hidden" name="window" value={timeWindow} />
+      <FilterInputs timeWindow={timeWindow} instructorId={instructorId} />
       <select
-        key={value}
+        key={value ?? "none"}
         name="course"
         aria-label="Course"
-        defaultValue={value}
+        defaultValue={value ?? ""}
         onChange={(e) => e.currentTarget.form?.requestSubmit()}
         className="h-9 rounded-md border bg-background px-3 text-sm"
       >
+        {value === null && (
+          <option value="" disabled>
+            Pick a course
+          </option>
+        )}
         {courses.map((c) => (
+          <option key={c.id} value={c.id}>
+            {c.title}
+          </option>
+        ))}
+      </select>
+    </Form>
+  );
+}
+
+/** Admin-only instructor and course filters. Changing the instructor resets the course. */
+export function AdminFilters({
+  instructors,
+  courses,
+  instructorId,
+  courseId,
+  timeWindow,
+}: {
+  instructors: Array<{ id: number; name: string }>;
+  courses: Array<{ id: number; title: string; instructorId: number }>;
+  instructorId: number | null;
+  courseId: number | null;
+  timeWindow: TimeWindow;
+}) {
+  const visibleCourses =
+    instructorId === null
+      ? courses
+      : courses.filter((c) => c.instructorId === instructorId);
+  const selectClass = "h-9 rounded-md border bg-background px-3 text-sm";
+  return (
+    <Form
+      method="get"
+      preventScrollReset
+      className="mb-6 flex flex-wrap items-center gap-3"
+    >
+      <FilterInputs timeWindow={timeWindow} />
+      <select
+        name="instructorId"
+        aria-label="Instructor"
+        defaultValue={instructorId ?? ""}
+        onChange={(e) => {
+          const form = e.currentTarget.form!;
+          (form.elements.namedItem("courseId") as HTMLSelectElement).value = "";
+          form.requestSubmit();
+        }}
+        className={selectClass}
+      >
+        <option value="">All instructors</option>
+        {instructors.map((i) => (
+          <option key={i.id} value={i.id}>
+            {i.name}
+          </option>
+        ))}
+      </select>
+      <select
+        key={`${instructorId}`}
+        name="courseId"
+        aria-label="Course filter"
+        defaultValue={courseId ?? ""}
+        onChange={(e) => e.currentTarget.form?.requestSubmit()}
+        className={selectClass}
+      >
+        <option value="">All courses</option>
+        {visibleCourses.map((c) => (
           <option key={c.id} value={c.id}>
             {c.title}
           </option>

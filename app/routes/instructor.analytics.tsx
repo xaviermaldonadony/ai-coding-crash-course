@@ -1,11 +1,12 @@
 import { Link, data, isRouteErrorResponse } from "react-router";
 import type { Route } from "./+types/instructor.analytics";
 import { requireUserId } from "~/lib/access.server";
-import { getUserById } from "~/services/userService";
+import { getUserById, getUsersByRole } from "~/services/userService";
 import {
-  getInstructorAnalytics,
-  getInstructorTimeSeries,
+  getAnalytics,
+  getTimeSeries,
   getLessonFunnel,
+  type AnalyticsScope,
   PLATFORM_FEE_RATE,
   TIME_WINDOWS,
 } from "~/services/analyticsService";
@@ -14,6 +15,7 @@ import { formatPrice } from "~/lib/utils";
 import { Card, CardContent, CardHeader } from "~/components/ui/card";
 import { Button } from "~/components/ui/button";
 import {
+  AdminFilters,
   AnalyticsCharts,
   CoursePicker,
   LessonFunnel,
@@ -28,34 +30,86 @@ export function meta() {
   ];
 }
 
+function parseId(value: string | null, name: string) {
+  if (value === null || value === "") return null;
+  const id = Number(value);
+  if (!Number.isInteger(id) || id <= 0) {
+    throw data(`Invalid ${name}.`, { status: 400 });
+  }
+  return id;
+}
+
 export async function loader({ request }: Route.LoaderArgs) {
   const currentUserId = await requireUserId(request);
 
   const user = getUserById(currentUserId);
-  if (!user || user.role !== UserRole.Instructor) {
-    throw data("Only instructors can access this page.", { status: 403 });
+  const isAdmin = user?.role === UserRole.Admin;
+  if (!user || (user.role !== UserRole.Instructor && !isAdmin)) {
+    throw data("Only instructors and admins can access this page.", {
+      status: 403,
+    });
   }
 
-  const requested = new URL(request.url).searchParams.get("window");
-  const timeWindow =
-    TIME_WINDOWS.find((w) => w === requested) ?? "30d";
+  const params = new URL(request.url).searchParams;
+  const requested = params.get("window");
+  const timeWindow = TIME_WINDOWS.find((w) => w === requested) ?? "30d";
 
-  const analytics = getInstructorAnalytics(currentUserId);
-  const requestedCourse = Number(
-    new URL(request.url).searchParams.get("course")
-  );
+  // Instructors only ever see their own data; filters are admin-only.
+  let instructorId: number | null = null;
+  let courseId: number | null = null;
+  let scope: AnalyticsScope = { type: "instructor", instructorId: currentUserId };
+  const platformCourses = isAdmin ? getAnalytics({ type: "all" }).courses : [];
+  if (isAdmin) {
+    instructorId = parseId(params.get("instructorId"), "instructorId");
+    courseId = parseId(params.get("courseId"), "courseId");
+    if (instructorId !== null) {
+      const selected = getUserById(instructorId);
+      if (!selected || selected.role !== UserRole.Instructor) {
+        throw data("Instructor not found.", { status: 404 });
+      }
+    }
+    if (courseId !== null) {
+      const course = platformCourses.find((c) => c.id === courseId);
+      if (!course) throw data("Course not found.", { status: 404 });
+      if (instructorId !== null && course.instructorId !== instructorId) {
+        throw data("Course does not belong to this instructor.", {
+          status: 400,
+        });
+      }
+      scope = { type: "course", courseId };
+    } else if (instructorId !== null) {
+      scope = { type: "instructor", instructorId };
+    } else {
+      scope = { type: "all" };
+    }
+  }
+
+  const analytics = getAnalytics(scope);
+  const requestedCourse = Number(params.get("course"));
   const funnelCourse =
     analytics.courses.find((c) => c.id === requestedCourse) ??
-    analytics.courses[0];
+    (isAdmin && analytics.courses.length !== 1 ? undefined : analytics.courses[0]);
 
   return {
     timeWindow,
-    series: getInstructorTimeSeries(currentUserId, timeWindow),
+    series: getTimeSeries(scope, timeWindow),
     analytics,
+    isAdmin,
+    instructorId,
+    courseId,
+    instructors: isAdmin
+      ? getUsersByRole(UserRole.Instructor).map((i) => ({
+          id: i.id,
+          name: i.name,
+        }))
+      : [],
+    platformCourses: platformCourses.map((c) => ({
+      id: c.id,
+      title: c.title,
+      instructorId: c.instructorId,
+    })),
     funnelCourseId: funnelCourse?.id ?? null,
-    funnel: funnelCourse
-      ? getLessonFunnel(currentUserId, funnelCourse.id)
-      : null,
+    funnel: funnelCourse ? getLessonFunnel(scope, funnelCourse.id) : null,
     feePercent: Math.round(PLATFORM_FEE_RATE * 100),
   };
 }
@@ -87,8 +141,19 @@ function Kpi({
 export default function InstructorAnalytics({
   loaderData,
 }: Route.ComponentProps) {
-  const { analytics, feePercent, timeWindow, series, funnel, funnelCourseId } =
-    loaderData;
+  const {
+    analytics,
+    feePercent,
+    timeWindow,
+    series,
+    funnel,
+    funnelCourseId,
+    isAdmin,
+    instructorId,
+    courseId,
+    instructors,
+    platformCourses,
+  } = loaderData;
   const isEmpty =
     analytics.courses.length === 0 ||
     analytics.courses.every((c) => c.sales === 0);
@@ -98,9 +163,21 @@ export default function InstructorAnalytics({
       <div className="mb-8">
         <h1 className="text-3xl font-bold">Analytics</h1>
         <p className="mt-1 text-muted-foreground">
-          Your sales and earnings across all courses
+          {isAdmin
+            ? "Sales and earnings across the platform"
+            : "Your sales and earnings across all courses"}
         </p>
       </div>
+
+      {isAdmin && (
+        <AdminFilters
+          instructors={instructors}
+          courses={platformCourses}
+          instructorId={instructorId}
+          courseId={courseId}
+          timeWindow={timeWindow}
+        />
+      )}
 
       {isEmpty ? (
         <div className="flex flex-col items-center justify-center py-16 text-center">
@@ -173,6 +250,7 @@ export default function InstructorAnalytics({
             <thead className="border-b text-muted-foreground">
               <tr>
                 <th className="py-2 font-medium">Course</th>
+                {isAdmin && <th className="py-2 font-medium">Instructor</th>}
                 <th className="py-2 text-right font-medium">Sales</th>
                 <th className="py-2 text-right font-medium">Enrollments</th>
                 <th className="py-2 text-right font-medium">Completion</th>
@@ -195,6 +273,9 @@ export default function InstructorAnalytics({
                       </span>
                     )}
                   </td>
+                  {isAdmin && (
+                    <td className="py-2">{course.instructorName}</td>
+                  )}
                   <td className="py-2 text-right">{course.sales}</td>
                   <td className="py-2 text-right">{course.enrollments}</td>
                   <td className="py-2 text-right">
@@ -208,19 +289,28 @@ export default function InstructorAnalytics({
         </>
       )}
 
-      {funnel && funnelCourseId !== null && (
+      {analytics.courses.length > 0 && (
         <section className="mt-8">
           <div className="mb-4 flex items-center justify-between">
             <h2 className="text-lg font-semibold">Lesson drop-off</h2>
-            <CoursePicker
-              courses={analytics.courses}
-              value={funnelCourseId}
-              timeWindow={timeWindow}
-            />
+            {analytics.courses.length > 1 && (
+              <CoursePicker
+                courses={analytics.courses}
+                value={funnelCourseId}
+                timeWindow={timeWindow}
+                instructorId={instructorId}
+              />
+            )}
           </div>
           <Card>
             <CardContent className="pt-6">
-              <LessonFunnel lessons={funnel.lessons} />
+              {funnel ? (
+                <LessonFunnel lessons={funnel.lessons} />
+              ) : (
+                <p className="py-8 text-center text-sm text-muted-foreground">
+                  Pick a course to see where students drop off.
+                </p>
+              )}
             </CardContent>
           </Card>
         </section>
