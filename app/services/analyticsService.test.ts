@@ -11,7 +11,11 @@ vi.mock("~/db", () => ({
   },
 }));
 
-import { getInstructorAnalytics, getInstructorTimeSeries } from "./analyticsService";
+import {
+  getInstructorAnalytics,
+  getInstructorTimeSeries,
+  getLessonFunnel,
+} from "./analyticsService";
 import { createPurchase, createTeamPurchase } from "./purchaseService";
 
 function addCourse(
@@ -279,5 +283,122 @@ describe("analyticsService completion and ratings", () => {
     const result = getInstructorAnalytics(base.instructor.id);
     expect(result.ratingCount).toBe(3);
     expect(result.averageRating).toBe(4);
+  });
+});
+
+describe("getLessonFunnel", () => {
+  beforeEach(() => {
+    testDb = createTestDb();
+    base = seedBaseData(testDb);
+  });
+
+  function addModule(courseId: number, position: number) {
+    return testDb
+      .insert(schema.modules)
+      .values({ courseId, title: `M${position}`, position })
+      .returning()
+      .get();
+  }
+  function addLesson(moduleId: number, position: number, title: string) {
+    return testDb
+      .insert(schema.lessons)
+      .values({ moduleId, title, position })
+      .returning()
+      .get();
+  }
+  function addStudent(n: number) {
+    return testDb
+      .insert(schema.users)
+      .values({
+        name: `F${n}`,
+        email: `f${n}@example.com`,
+        role: schema.UserRole.Student,
+      })
+      .returning()
+      .get();
+  }
+  function reach(
+    userId: number,
+    lessonId: number,
+    status = schema.LessonProgressStatus.InProgress
+  ) {
+    testDb.insert(schema.lessonProgress).values({ userId, lessonId, status }).run();
+  }
+
+  it("orders lessons by module then lesson position", () => {
+    const m2 = addModule(base.course.id, 2);
+    const m1 = addModule(base.course.id, 1);
+    addLesson(m2.id, 1, "C");
+    addLesson(m1.id, 2, "B");
+    addLesson(m1.id, 1, "A");
+
+    const funnel = getLessonFunnel(base.instructor.id, base.course.id);
+    expect(funnel?.lessons.map((l) => l.title)).toEqual(["A", "B", "C"]);
+  });
+
+  it("counts distinct students regardless of status, with zero for unreached lessons", () => {
+    const m = addModule(base.course.id, 1);
+    const l1 = addLesson(m.id, 1, "A");
+    const l2 = addLesson(m.id, 2, "B");
+    addLesson(m.id, 3, "C");
+    const s1 = addStudent(1);
+    const s2 = addStudent(2);
+    reach(s1.id, l1.id, schema.LessonProgressStatus.NotStarted);
+    reach(s1.id, l1.id, schema.LessonProgressStatus.Completed); // duplicate student
+    reach(s2.id, l1.id);
+    reach(s1.id, l2.id);
+
+    const funnel = getLessonFunnel(base.instructor.id, base.course.id);
+    expect(funnel?.lessons.map((l) => l.reached)).toEqual([2, 1, 0]);
+  });
+
+  it("computes drop-off between consecutive lessons and flags the worst", () => {
+    const m = addModule(base.course.id, 1);
+    const l1 = addLesson(m.id, 1, "A");
+    const l2 = addLesson(m.id, 2, "B");
+    const l3 = addLesson(m.id, 3, "C");
+    const [s1, s2, s3, s4] = [1, 2, 3, 4].map(addStudent);
+    for (const s of [s1, s2, s3, s4]) reach(s.id, l1.id);
+    for (const s of [s1, s2, s3]) reach(s.id, l2.id); // 25% lost
+    reach(s1.id, l3.id); // 2 of 3 lost
+
+    const { lessons } = getLessonFunnel(base.instructor.id, base.course.id)!;
+    expect(lessons.map((l) => l.dropOff)).toEqual([null, 0.25, 2 / 3]);
+    expect(lessons.map((l) => l.isWorst)).toEqual([false, false, true]);
+  });
+
+  it("flags no lesson when nobody drops off", () => {
+    const m = addModule(base.course.id, 1);
+    const l1 = addLesson(m.id, 1, "A");
+    const l2 = addLesson(m.id, 2, "B");
+    const s = addStudent(1);
+    reach(s.id, l1.id);
+    reach(s.id, l2.id);
+
+    const { lessons } = getLessonFunnel(base.instructor.id, base.course.id)!;
+    expect(lessons.some((l) => l.isWorst)).toBe(false);
+  });
+
+  it("returns an empty funnel for a course with no lessons", () => {
+    const funnel = getLessonFunnel(base.instructor.id, base.course.id);
+    expect(funnel?.lessons).toEqual([]);
+  });
+
+  it("returns null for draft courses and other instructors' courses", () => {
+    const draft = testDb
+      .insert(schema.courses)
+      .values({
+        title: "d",
+        slug: "d",
+        description: "d",
+        salesCopy: "s",
+        instructorId: base.instructor.id,
+        categoryId: base.category.id,
+        status: schema.CourseStatus.Draft,
+      })
+      .returning()
+      .get();
+    expect(getLessonFunnel(base.instructor.id, draft.id)).toBeNull();
+    expect(getLessonFunnel(base.user.id, base.course.id)).toBeNull();
   });
 });

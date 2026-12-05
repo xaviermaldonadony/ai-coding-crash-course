@@ -1,10 +1,13 @@
-import { eq, inArray, ne, and } from "drizzle-orm";
+import { eq, inArray, ne, and, asc } from "drizzle-orm";
 import { db } from "~/db";
 import {
   courses,
   purchases,
   enrollments,
   courseRatings,
+  lessons,
+  modules,
+  lessonProgress,
   CourseStatus,
 } from "~/db/schema";
 
@@ -191,4 +194,87 @@ export function getInstructorTimeSeries(
       count: countByDay.get(date) ?? 0,
     })),
   };
+}
+
+// ─── Lesson drop-off funnel ───
+
+/**
+ * Per-lesson reach for one of the instructor's non-draft courses, in course
+ * order (module position, then lesson position). A student "reached" a lesson
+ * when any progress row exists for them and it, whatever its status.
+ * `dropOff` is the share of students who reached the previous lesson but not
+ * this one (null for the first lesson). `isWorst` flags the single largest
+ * drop-off, first on ties; nothing is flagged when no one drops off.
+ * Returns null when the course is not the instructor's or is a draft.
+ */
+export function getLessonFunnel(instructorId: number, courseId: number) {
+  const course = db
+    .select()
+    .from(courses)
+    .where(
+      and(
+        eq(courses.id, courseId),
+        eq(courses.instructorId, instructorId),
+        ne(courses.status, CourseStatus.Draft)
+      )
+    )
+    .get();
+  if (!course) return null;
+
+  const ordered = db
+    .select({ id: lessons.id, title: lessons.title })
+    .from(lessons)
+    .innerJoin(modules, eq(lessons.moduleId, modules.id))
+    .where(eq(modules.courseId, courseId))
+    .orderBy(asc(modules.position), asc(lessons.position))
+    .all();
+
+  const progress = ordered.length
+    ? db
+        .select({
+          lessonId: lessonProgress.lessonId,
+          userId: lessonProgress.userId,
+        })
+        .from(lessonProgress)
+        .where(
+          inArray(
+            lessonProgress.lessonId,
+            ordered.map((l) => l.id)
+          )
+        )
+        .all()
+    : [];
+
+  const reachedBy = new Map<number, Set<number>>();
+  for (const p of progress) {
+    if (!reachedBy.has(p.lessonId)) reachedBy.set(p.lessonId, new Set());
+    reachedBy.get(p.lessonId)!.add(p.userId);
+  }
+
+  const result = ordered.map((lesson, i) => {
+    const reached = reachedBy.get(lesson.id) ?? new Set<number>();
+    let dropOff: number | null = null;
+    if (i > 0) {
+      const previous = reachedBy.get(ordered[i - 1].id) ?? new Set<number>();
+      const lost = [...previous].filter((u) => !reached.has(u)).length;
+      dropOff = previous.size ? lost / previous.size : 0;
+    }
+    return {
+      id: lesson.id,
+      title: lesson.title,
+      reached: reached.size,
+      dropOff,
+      isWorst: false,
+    };
+  });
+
+  let worst: (typeof result)[number] | null = null;
+  for (const l of result) {
+    if (l.dropOff !== null && l.dropOff > 0 && (!worst || l.dropOff > worst.dropOff!)) {
+      worst = l;
+    }
+  }
+  if (worst) worst.isWorst = true;
+
+  return { lessons: result };
 }

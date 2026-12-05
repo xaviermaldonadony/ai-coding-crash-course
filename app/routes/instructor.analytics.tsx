@@ -5,6 +5,7 @@ import { getUserById } from "~/services/userService";
 import {
   getInstructorAnalytics,
   getInstructorTimeSeries,
+  getLessonFunnel,
   PLATFORM_FEE_RATE,
   TIME_WINDOWS,
 } from "~/services/analyticsService";
@@ -12,7 +13,12 @@ import { CourseStatus, UserRole } from "~/db/schema";
 import { formatPrice } from "~/lib/utils";
 import { Card, CardContent, CardHeader } from "~/components/ui/card";
 import { Button } from "~/components/ui/button";
-import { AnalyticsCharts, WindowSelector } from "~/components/analytics-charts";
+import {
+  AnalyticsCharts,
+  CoursePicker,
+  LessonFunnel,
+  WindowSelector,
+} from "~/components/analytics-charts";
 import { AlertTriangle, BarChart3 } from "lucide-react";
 
 export function meta() {
@@ -34,10 +40,22 @@ export async function loader({ request }: Route.LoaderArgs) {
   const timeWindow =
     TIME_WINDOWS.find((w) => w === requested) ?? "30d";
 
+  const analytics = getInstructorAnalytics(currentUserId);
+  const requestedCourse = Number(
+    new URL(request.url).searchParams.get("course")
+  );
+  const funnelCourse =
+    analytics.courses.find((c) => c.id === requestedCourse) ??
+    analytics.courses[0];
+
   return {
     timeWindow,
     series: getInstructorTimeSeries(currentUserId, timeWindow),
-    analytics: getInstructorAnalytics(currentUserId),
+    analytics,
+    funnelCourseId: funnelCourse?.id ?? null,
+    funnel: funnelCourse
+      ? getLessonFunnel(currentUserId, funnelCourse.id)
+      : null,
     feePercent: Math.round(PLATFORM_FEE_RATE * 100),
   };
 }
@@ -69,7 +87,8 @@ function Kpi({
 export default function InstructorAnalytics({
   loaderData,
 }: Route.ComponentProps) {
-  const { analytics, feePercent, timeWindow, series } = loaderData;
+  const { analytics, feePercent, timeWindow, series, funnel, funnelCourseId } =
+    loaderData;
   const isEmpty =
     analytics.courses.length === 0 ||
     analytics.courses.every((c) => c.sales === 0);
@@ -187,6 +206,24 @@ export default function InstructorAnalytics({
             </tbody>
           </table>
         </>
+      )}
+
+      {funnel && funnelCourseId !== null && (
+        <section className="mt-8">
+          <div className="mb-4 flex items-center justify-between">
+            <h2 className="text-lg font-semibold">Lesson drop-off</h2>
+            <CoursePicker
+              courses={analytics.courses}
+              value={funnelCourseId}
+              timeWindow={timeWindow}
+            />
+          </div>
+          <Card>
+            <CardContent className="pt-6">
+              <LessonFunnel lessons={funnel.lessons} />
+            </CardContent>
+          </Card>
+        </section>
       )}
     </div>
   );
